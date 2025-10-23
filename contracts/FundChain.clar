@@ -9,17 +9,23 @@
 (define-constant ERR_CONTRACT_PAUSED (err u1009))
 (define-constant ERR_PROGRAM_EXISTS (err u1010))
 (define-constant ERR_INVALID_THRESHOLD (err u1011))
+(define-constant ERR_MILESTONE_NOT_FOUND (err u1012))
+(define-constant ERR_MILESTONE_ALREADY_COMPLETED (err u1013))
+(define-constant ERR_MILESTONE_ALREADY_EXISTS (err u1014))
+(define-constant ERR_INVALID_PERCENTAGE (err u1015))
 
 (define-constant CONTRACT_OWNER tx-sender)
 (define-constant MIN_DONATION u100000)
 (define-constant VOTING_PERIOD u144)
 (define-constant MIN_QUORUM u10)
 (define-constant APPROVAL_THRESHOLD u60)
+(define-constant MAX_MILESTONES u10)
 
 (define-data-var total-funds uint u0)
 (define-data-var contract-paused bool false)
 (define-data-var proposal-count uint u0)
 (define-data-var program-count uint u0)
+(define-data-var milestone-count uint u0)
 
 (define-map programs
     { program-id: uint }
@@ -70,6 +76,30 @@
     { authorized: bool }
 )
 
+(define-map milestones
+    { milestone-id: uint }
+    {
+        proposal-id: uint,
+        program-id: uint,
+        description: (string-ascii 200),
+        funding-percentage: uint,
+        amount: uint,
+        completed: bool,
+        verified-by: (optional principal),
+        completion-block: uint
+    }
+)
+
+(define-map proposal-milestones
+    { proposal-id: uint }
+    {
+        milestone-ids: (list 10 uint),
+        total-milestones: uint,
+        completed-milestones: uint,
+        funds-released: uint
+    }
+)
+
 (define-private (is-contract-owner)
     (is-eq tx-sender CONTRACT_OWNER)
 )
@@ -115,6 +145,14 @@
 
 (define-read-only (get-vote (proposal-id uint) (voter principal))
     (map-get? votes { proposal-id: proposal-id, voter: voter })
+)
+
+(define-read-only (get-milestone (milestone-id uint))
+    (map-get? milestones { milestone-id: milestone-id })
+)
+
+(define-read-only (get-proposal-milestones (proposal-id uint))
+    (map-get? proposal-milestones { proposal-id: proposal-id })
 )
 
 (define-public (register-program (name (string-ascii 50)) (description (string-ascii 200)))
@@ -328,6 +366,97 @@
             { program-id: program-id }
             (merge program-data { active: false })
         )
+        (ok true)
+    )
+)
+
+(define-public (create-milestone (proposal-id uint) (description (string-ascii 200)) (funding-percentage uint))
+    (let
+        (
+            (milestone-id (+ (var-get milestone-count) u1))
+            (proposal-data (unwrap! (map-get? proposals { proposal-id: proposal-id }) ERR_PROPOSAL_NOT_FOUND))
+            (program-id (get program-id proposal-data))
+            (current-milestones (default-to 
+                { milestone-ids: (list), total-milestones: u0, completed-milestones: u0, funds-released: u0 }
+                (map-get? proposal-milestones { proposal-id: proposal-id })))
+            (milestone-amount (/ (* (get amount proposal-data) funding-percentage) u100))
+        )
+        (asserts! (not (var-get contract-paused)) ERR_CONTRACT_PAUSED)
+        (asserts! (not (get executed proposal-data)) ERR_PROPOSAL_NOT_PASSED)
+        (asserts! (or (is-program-admin program-id) (is-contract-owner)) ERR_UNAUTHORIZED)
+        (asserts! (and (> funding-percentage u0) (<= funding-percentage u100)) ERR_INVALID_PERCENTAGE)
+        (asserts! (< (get total-milestones current-milestones) MAX_MILESTONES) ERR_INVALID_AMOUNT)
+        
+        (map-set milestones
+            { milestone-id: milestone-id }
+            {
+                proposal-id: proposal-id,
+                program-id: program-id,
+                description: description,
+                funding-percentage: funding-percentage,
+                amount: milestone-amount,
+                completed: false,
+                verified-by: none,
+                completion-block: u0
+            }
+        )
+        
+        (map-set proposal-milestones
+            { proposal-id: proposal-id }
+            {
+                milestone-ids: (unwrap! (as-max-len? (append (get milestone-ids current-milestones) milestone-id) u10) ERR_INVALID_AMOUNT),
+                total-milestones: (+ (get total-milestones current-milestones) u1),
+                completed-milestones: (get completed-milestones current-milestones),
+                funds-released: (get funds-released current-milestones)
+            }
+        )
+        
+        (var-set milestone-count milestone-id)
+        (ok milestone-id)
+    )
+)
+
+(define-public (complete-milestone (milestone-id uint))
+    (let
+        (
+            (milestone-data (unwrap! (map-get? milestones { milestone-id: milestone-id }) ERR_MILESTONE_NOT_FOUND))
+            (proposal-id (get proposal-id milestone-data))
+            (program-id (get program-id milestone-data))
+            (proposal-data (unwrap! (map-get? proposals { proposal-id: proposal-id }) ERR_PROPOSAL_NOT_FOUND))
+            (program-data (unwrap! (map-get? programs { program-id: program-id }) ERR_PROGRAM_NOT_FOUND))
+            (milestone-tracking (unwrap! (map-get? proposal-milestones { proposal-id: proposal-id }) ERR_MILESTONE_NOT_FOUND))
+            (milestone-amount (get amount milestone-data))
+        )
+        (asserts! (not (var-get contract-paused)) ERR_CONTRACT_PAUSED)
+        (asserts! (not (get completed milestone-data)) ERR_MILESTONE_ALREADY_COMPLETED)
+        (asserts! (get executed proposal-data) ERR_PROPOSAL_NOT_PASSED)
+        (asserts! (or (is-program-admin program-id) (is-contract-owner)) ERR_UNAUTHORIZED)
+        (asserts! (<= milestone-amount (var-get total-funds)) ERR_INSUFFICIENT_FUNDS)
+        
+        (try! (as-contract (stx-transfer? milestone-amount tx-sender (get organizer program-data))))
+        
+        (map-set milestones
+            { milestone-id: milestone-id }
+            (merge milestone-data 
+                {
+                    completed: true,
+                    verified-by: (some tx-sender),
+                    completion-block: stacks-block-height
+                }
+            )
+        )
+        
+        (map-set proposal-milestones
+            { proposal-id: proposal-id }
+            (merge milestone-tracking
+                {
+                    completed-milestones: (+ (get completed-milestones milestone-tracking) u1),
+                    funds-released: (+ (get funds-released milestone-tracking) milestone-amount)
+                }
+            )
+        )
+        
+        (var-set total-funds (- (var-get total-funds) milestone-amount))
         (ok true)
     )
 )
